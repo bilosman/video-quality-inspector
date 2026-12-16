@@ -1,7 +1,7 @@
 [project]
 name = "video-quality-inspector"
 version = "0.1.0"
-description = "Add your description here"
+description = "A video dataset quality inspector for detecting blur, exposure issues, frozen footage, and duplicates before machine learning training"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["opencv-python"]
