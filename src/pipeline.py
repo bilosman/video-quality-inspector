@@ -1,41 +1,70 @@
 import argparse
 import csv
+import math
 import sys
 from pathlib import Path
 
 import cv2
 
 from .ingestion import read_video, validate_sample_rate
+from .metrics import detect_blur
 
 
+DEFAULT_BLUR_THRESHOLD = 100.0
 REPORT_FIELDS = (
     "filename", "width", "height", "fps", "frame_count", "duration_seconds",
     "file_size_bytes", "frames_sampled", "decode_status", "error",
+    "blur_threshold", "mean_laplacian_variance", "blurred_frame_count",
+    "blurred_frame_ratio",
 )
 
 
-def inspect_video(path: Path, rate: float) -> dict:
-    row = {"filename": path.name, "frames_sampled": 0, "decode_status": "ok", "error": ""}
+def inspect_video(path: Path, rate: float, blur_threshold: float = DEFAULT_BLUR_THRESHOLD) -> dict:
+    row = {
+        "filename": path.name,
+        "frames_sampled": 0,
+        "decode_status": "ok",
+        "error": "",
+        "blur_threshold": blur_threshold,
+        "blurred_frame_count": 0,
+    }
+    variance_sum = 0.0
     try:
         row["file_size_bytes"] = path.stat().st_size
         with read_video(path, rate) as (metadata, samples):
             row.update(metadata)
-            for _ in samples:
+            for _, frame in samples:
+                score = detect_blur(frame)
+                variance_sum += score
                 row["frames_sampled"] += 1
+                if score < blur_threshold:
+                    row["blurred_frame_count"] += 1
     except (OSError, ValueError, cv2.error) as error:
         row["decode_status"] = "error"
         row["error"] = str(error)
+
+    count = row["frames_sampled"]
+    if count:
+        row["mean_laplacian_variance"] = variance_sum / count
+        row["blurred_frame_ratio"] = row["blurred_frame_count"] / count
     return row
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Inspect MP4 metadata and decoding.")
+    parser = argparse.ArgumentParser(description="Inspect MP4 metadata, decoding and blur.")
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
     parser.add_argument("--output", type=Path, required=True, help="Directory for report.csv")
     parser.add_argument(
         "--sample-rate", type=float, default=1.0, help="Frames to sample per second (default: 1)"
     )
+    parser.add_argument(
+        "--blur-threshold", type=float, default=DEFAULT_BLUR_THRESHOLD,
+        help="Flag samples with Laplacian variance below this value (default: %(default)s)",
+    )
     args = parser.parse_args()
+
+    if not math.isfinite(args.blur_threshold) or args.blur_threshold < 0:
+        parser.error("--blur-threshold must be finite and non-negative")
 
     try:
         validate_sample_rate(args.sample_rate)
@@ -58,7 +87,7 @@ def main() -> int:
         writer = csv.DictWriter(report, fieldnames=REPORT_FIELDS)
         writer.writeheader()
         for path in videos:
-            row = inspect_video(path, args.sample_rate)
+            row = inspect_video(path, args.sample_rate, args.blur_threshold)
             writer.writerow(row)
             if row["decode_status"] == "error":
                 print(f"{path.name}: {row['error']}", file=sys.stderr)
