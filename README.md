@@ -1,7 +1,8 @@
 # Video Quality Inspector
 
 Inspect a directory of MP4s and report metadata, decoding problems, blur,
-exposure and suspected freezes in CSV.
+exposure, suspected freezes and duplicate pairs in CSV. Each video receives
+a quality decision and the reasons behind it.
 
 ## Run
 
@@ -15,15 +16,15 @@ python -m src.pipeline --input data/test --output outputs --sample-rate 1 --blur
 ```
 
 The CLI reads MP4 files directly inside the input directory in filename order.
-It creates the output directory if needed and writes `report.csv`, replacing any
-previous report at that path. The input videos and labels are left untouched.
+It creates the output directory if needed and replaces `report.csv` and
+`duplicate_pairs.csv` there. The input videos and labels are left untouched.
 
 ## Sampling
 
 `--sample-rate` is a positive, finite number of samples per second. The default
 is 1. For example, a rate of 0.5 selects one frame every two seconds.
-OpenCV decodes frames sequentially. Blur and exposure use the first frame in
-each time interval, starting at zero. The sampler skips empty intervals and
+OpenCV decodes frames sequentially. Blur, exposure and visual matching use the
+first frame in each time interval, starting at zero. The sampler skips empty intervals and
 never repeats a frame to meet a higher rate. Freeze detection uses every
 decoded frame in the same pass.
 
@@ -137,6 +138,89 @@ Static scenes and slow changes can resemble freezes. A long gap between
 timestamps can also inflate the measured duration. Review the reported region
 before deciding whether the footage is usable.
 
+## Duplicate checks
+
+For each pair of readable videos, matching SHA-256 file hashes identify an
+`exact_copy`. This also works offline. If pretrained weights are cached, the
+inspector also checks for visually similar clips whose bytes differ.
+
+To allow the first download of the official ResNet-18 ImageNet weights
+(about 45 MB), run the following command with the environment active.
+
+```sh
+python -m src.pipeline --input data/test --output outputs --download-weights
+```
+
+Subsequent runs use the Torch Hub cache. Only the weights are downloaded.
+Frames stay local. If the weights are absent and the download option is
+omitted, the CLI prints a warning and reports `exact_only`.
+
+The CPU model uses torchvision's RGB preprocessing, replaces the classifier
+with an identity layer and runs in evaluation and inference modes. Each
+sample produces a normalized 512-dimensional vector. The inspector processes
+up to eight frames at a time and normalizes their accumulated sum once per
+video. Each frame has equal weight, including those in a short final batch.
+
+The inspector compares the resulting video vectors using cosine similarity.
+A score **strictly above** `--duplicate-threshold` (default 0.98, range 0–1)
+marks a `candidate` for review. Averaging loses frame order, and different
+actions in the same scene may look similar. Pair comparisons grow quadratically
+with the number of videos.
+
+### Pair report
+
+`duplicate_pairs.csv` lists each matching pair once, with both filenames, the
+match type and the cosine similarity when available. Exact matches take
+precedence. Neither filename is presumed to be the original.
+
+`report.csv` counts each match for both videos. `exact_duplicate_count` counts
+byte matches and `similar_video_count` counts additional visual candidates.
+Blank counts mean the check was unavailable.
+
+| `duplicate_check` | Meaning |
+| --- | --- |
+| `exact_and_visual` | Hashes and visual embeddings were compared. |
+| `exact_only` | Hashes were compared without pretrained weights. |
+| `no_peer` | No other eligible video was available. |
+| `excluded` | Decoding or duplicate analysis failed for this video. |
+
+The six local fixtures yielded one exact pair, `clean.mp4` and
+`duplicate.mp4`. This run used `exact_only`. Pretrained similarity scores
+remain unverified. All variants share a source, so visual matches among
+degraded clips are possible.
+
+## Quality decisions
+
+The inspector assigns a `status` after comparing videos. The most severe
+finding wins. The `reasons` column keeps all findings, separated by `|`,
+with failures first. A passing row has an empty reasons field.
+
+| Status | Trigger | Reason codes |
+| --- | --- | --- |
+| FAIL | Decoding failed, or decoding succeeded with no samples | `decode_error`, `no_samples` |
+| FAIL | A visual defect exceeds the allowed fraction of samples | `excessive_blur`, `underexposure`, `overexposure` |
+| REVIEW | A freeze, an exact copy or a visual match was found | `freeze`, `exact_duplicate`, `duplicate_candidate` |
+| REVIEW | Hashing or embedding failed for a readable video | `duplicate_check_failed` |
+| PASS | No issues were found by the checks performed | |
+
+`--max-flagged-ratio` sets the allowed fraction from 0 to 1 (default 0.2).
+The inspector compares each of the three visual ratios separately against
+this limit. With 10 samples, 2 blurry samples are allowed and 3 trigger
+`excessive_blur`. If decoding stops early, the row still includes any
+findings from the frames read. Both members of a matching pair receive
+the duplicate reason. Check `duplicate_check` for the scope of matching.
+`exact_only` and `no_peer` do not trigger a review by themselves.
+
+### Fixture results
+
+With the defaults and exact matching only, all six videos received `FAIL`
+for `excessive_blur`. The blur cutoff of 100 flagged all 159 samples,
+including the clean clip's 26 samples. This makes the default unsuitable
+for accepting or rejecting this footage without calibration. The report
+also retained `underexposure` for the dark clip, `freeze` for the frozen
+clip and `exact_duplicate` for both the clean and duplicate clips. The
+bright clip still had no overexposure flags.
+
 ## Reading the report
 
 Each MP4 gets one row. An unreadable file, invalid metadata or fewer decoded
@@ -144,18 +228,19 @@ frames than reported sets `decode_status` to `error`. The row gives the reason,
 leaves unavailable values blank and retains the number of samples read so far.
 The CLI continues with the next file. OpenCV can conceal damaged frames, and
 frame counts can be inaccurate, so `ok` means no decoding problem was detected.
-Visual quality flags do not affect the decoding status or the exit code.
+The quality decision is separate from the decoding status and the exit code.
+A run can finish successfully even when a video receives `FAIL` for blur.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | All videos were processed successfully. |
-| 1 | A video failed. Check the CSV and standard error. |
+| 1 | A video or model failed. Check standard error and any available report. |
 | 2 | Invalid arguments, missing input directory or no MP4 files. |
 
 ## Test
 
-With the environment active, run `python -m pytest -q`. Integration tests use
-the local `data/test/clean.mp4` and `data/test/frozen.mp4` fixtures. The clean
+With the environment active, run `python -m pytest -q -rs`. Integration tests use
+the local clean, frozen and duplicate MP4 fixtures under `data/test`. The clean
 clip yields 26 samples at the default rate. The frozen clip test samples at
 0.1 FPS, so all three visual samples precede the frozen ending. The detector
 still finds it by comparing consecutive frames.
@@ -163,3 +248,8 @@ Media files are excluded from Git. A simulated decoder tests timing, early
 termination and resource release. Synthetic stripes and checkerboards test the
 blur score. Synthetic intensity patterns test exposure boundaries, pixel
 fractions and aggregation across complete and truncated clips.
+Deterministic vectors test cosine similarity, pair identity and batching.
+Evaluator tests cover strict ratio boundaries, missing samples, partial
+decodes, status precedence and multiple simultaneous reasons.
+The pretrained smoke test runs when the weights are cached and otherwise
+reports a skip. Tests never request a weights download.

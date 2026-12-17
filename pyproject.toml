@@ -4,7 +4,12 @@ version = "0.1.0"
 description = "A video dataset quality inspector for detecting blur, exposure issues, frozen footage, and duplicates before machine learning training"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy", "opencv-python"]
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "torch>=2.16.0",
+    "torchvision>=0.29.2",
+]
 
 [dependency-groups]
 dev = ["pytest"]

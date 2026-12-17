@@ -50,6 +50,8 @@ def test_cli_reports_video_metadata(tmp_path):
             "overexposed_frame_count", "overexposed_frame_ratio",
             "frames_decoded", "freeze_diff_threshold", "freeze_min_seconds",
             "freeze_count", "frozen_seconds", "first_freeze_start_seconds",
+            "duplicate_check", "duplicate_threshold", "exact_duplicate_count",
+            "similar_video_count", "max_flagged_ratio", "status", "reasons",
         ]
         rows = list(reader)
 
@@ -86,6 +88,11 @@ def test_cli_reports_video_metadata(tmp_path):
     assert int(row["freeze_count"]) == 0
     assert float(row["frozen_seconds"]) == 0
     assert row["first_freeze_start_seconds"] == ""
+    assert row["duplicate_check"] == "no_peer"
+    assert row["exact_duplicate_count"] == "0"
+    assert row["similar_video_count"] == ""
+    with (output_dir / "duplicate_pairs.csv").open(newline="") as pairs:
+        assert list(csv.DictReader(pairs)) == []
 
 
 def test_cli_detects_frozen_tail_even_with_sparse_visual_samples(tmp_path):
@@ -160,6 +167,8 @@ def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
     assert bad["frames_decoded"] == "0"
     assert bad["freeze_count"] == bad["frozen_seconds"] == ""
     assert bad["first_freeze_start_seconds"] == ""
+    assert bad["status"] == "FAIL"
+    assert bad["reasons"] == "decode_error"
     assert good["decode_status"] == "ok"
     assert good["frames_sampled"] == "13"  # 0, 2, ..., 24 seconds
     assert float(good["blur_threshold"]) == 0
@@ -176,6 +185,9 @@ def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
     assert float(good["freeze_diff_threshold"]) == 0.5
     assert float(good["freeze_min_seconds"]) == 3
     assert int(good["frames_decoded"]) == 1537
+    assert float(good["max_flagged_ratio"]) == 0.2
+    assert good["status"] == "FAIL"
+    assert good["reasons"] == "overexposure"
 
 
 def test_blur_uses_strict_threshold_for_each_sample(tmp_path, monkeypatch):
@@ -295,3 +307,160 @@ def test_cli_rejects_invalid_freeze_settings(tmp_path, option, value):
     assert option in result.stderr
     assert "unrecognized arguments" not in result.stderr
     assert not output.exists()
+
+
+@pytest.mark.parametrize("value", ["-0.1", "1.01", "nan", "inf"])
+def test_cli_rejects_invalid_duplicate_threshold(tmp_path, value):
+    output = tmp_path / "reports"
+    result = run_cli(tmp_path, output, "--duplicate-threshold", value)
+    assert result.returncode == 2
+    assert "--duplicate-threshold" in result.stderr
+    assert "between 0 and 1" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("value", ["-0.1", "1.01", "nan", "inf"])
+def test_cli_rejects_invalid_max_flagged_ratio(tmp_path, value):
+    output = tmp_path / "reports"
+    result = run_cli(tmp_path, output, "--max-flagged-ratio", value)
+    assert result.returncode == 2
+    assert "--max-flagged-ratio" in result.stderr
+    assert "between 0 and 1" in result.stderr
+    assert not output.exists()
+
+
+def test_cli_pass_has_empty_reasons_at_configured_limit(tmp_path, monkeypatch):
+    (tmp_path / "stripes.mp4").touch()
+    output = tmp_path / "reports"
+    # One flat sample and two sharp samples, all with normal brightness.
+    frames = np.full((3, 8, 8), 100, dtype=np.uint8)
+    frames[1:, :, 1::2] = 120
+    monkeypatch.setattr(
+        pipeline, "decode_video",
+        lambda path, rate: nullcontext(({}, ((i, frame, True) for i, frame in enumerate(frames)))),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "pipeline", "--input", str(tmp_path), "--output", str(output),
+        "--max-flagged-ratio", str(1 / 3),
+    ])
+    assert pipeline.main() == 0
+    with (output / "report.csv").open(newline="") as report:
+        (row,) = csv.DictReader(report)
+    assert float(row["max_flagged_ratio"]) == float(row["blurred_frame_ratio"]) == 1 / 3
+    assert row["status"] == "PASS"
+    assert row["reasons"] == ""
+
+
+def test_cli_reports_exact_pair_offline_and_excludes_unreadable_inputs(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "empty-cache"))
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    for name in ("clean.mp4", "duplicate.mp4"):
+        shutil.copyfile(PROJECT_ROOT / "data/test" / name, videos / name)
+    for name in ("bad1.mp4", "bad2.mp4"):
+        (videos / name).write_bytes(b"identical invalid content")
+    output = tmp_path / "reports"
+    result = run_cli(videos, output, "--duplicate-threshold", "0.95", "--max-flagged-ratio", "1")
+    assert result.returncode == 1, result.stderr
+    assert "exact_only" in result.stderr
+    with (output / "report.csv").open(newline="") as report:
+        rows = list(csv.DictReader(report))
+    for row in rows[:2]:
+        assert row["decode_status"] == "error"
+        assert row["duplicate_check"] == "excluded"
+        assert row["exact_duplicate_count"] == ""
+    for row in rows[2:]:
+        assert row["duplicate_check"] == "exact_only"
+        assert float(row["duplicate_threshold"]) == 0.95
+        assert row["exact_duplicate_count"] == "1"
+        assert row["similar_video_count"] == ""
+        assert row["status"] == "REVIEW"
+        assert row["reasons"] == "exact_duplicate"
+    with (output / "duplicate_pairs.csv").open(newline="") as report:
+        assert list(csv.DictReader(report)) == [{
+            "video_a": "clean.mp4", "video_b": "duplicate.mp4",
+            "match_type": "exact_copy", "cosine_similarity": "",
+        }]
+
+
+def test_visual_candidates_keep_both_identities_and_ignore_partial_videos(tmp_path, monkeypatch):
+    output = tmp_path / "reports"
+    for name in ("a.mp4", "b.mp4", "partial.mp4"):
+        (tmp_path / name).write_text(name)
+
+    def frames(path):
+        yield 0, np.zeros((2, 2, 3), dtype=np.uint8), True
+        yield 0.5, np.ones((2, 2, 3), dtype=np.uint8), False
+        if path.name == "partial.mp4":
+            raise ValueError("Truncated video")
+
+    batches = []
+
+    def encode(batch):
+        batches.append(len(batch))
+        return np.tile([1.0, 0.0], (len(batch), 1))
+
+    monkeypatch.setattr(pipeline, "load_encoder", lambda download: encode)
+    monkeypatch.setattr(
+        pipeline, "decode_video", lambda path, rate: nullcontext(({}, frames(path)))
+    )
+    monkeypatch.setattr(sys, "argv", ["pipeline", "--input", str(tmp_path), "--output", str(output)])
+    assert pipeline.main() == 1
+    assert batches == [1, 1]
+    with (output / "duplicate_pairs.csv").open(newline="") as report:
+        (pair,) = csv.DictReader(report)
+    assert (pair["video_a"], pair["video_b"]) == ("a.mp4", "b.mp4")
+    assert pair["match_type"] == "candidate"
+    assert float(pair["cosine_similarity"]) == pytest.approx(1)
+    with (output / "report.csv").open(newline="") as report:
+        a, b, partial = csv.DictReader(report)
+    assert a["similar_video_count"] == b["similar_video_count"] == "1"
+    assert a["exact_duplicate_count"] == b["exact_duplicate_count"] == "0"
+    assert a["status"] == b["status"] == "FAIL"
+    assert a["reasons"] == b["reasons"] == "excessive_blur|underexposure|duplicate_candidate"
+    assert partial["duplicate_check"] == "excluded"
+    assert partial["status"] == "FAIL"
+    assert partial["reasons"] == "decode_error|excessive_blur|underexposure"
+
+
+@pytest.mark.parametrize("failure", ["hash", "batch", "last_batch"])
+def test_duplicate_failure_does_not_discard_other_videos(tmp_path, monkeypatch, failure):
+    output = tmp_path / "reports"
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        (tmp_path / name).write_text(name)
+
+    def decode(path, rate):
+        value = 0 if path.name == "a.mp4" else 100
+        frame = np.full((2, 2, 3), value, dtype=np.uint8)
+        return nullcontext(({}, ((i, frame, True) for i in range(9))))
+
+    def digest(path):
+        if failure == "hash" and path.name == "a.mp4":
+            raise OSError("File disappeared")
+        return path.name
+
+    def encode(batch):
+        if not batch[0].any() and (
+            (failure == "batch" and len(batch) == 8)
+            or (failure == "last_batch" and len(batch) == 1)
+        ):
+            raise RuntimeError("Inference failed")
+        return np.tile([1.0, 0.0], (len(batch), 1))
+
+    monkeypatch.setattr(pipeline, "load_encoder", lambda download: encode)
+    monkeypatch.setattr(pipeline, "decode_video", decode)
+    monkeypatch.setattr(pipeline, "sha256", digest)
+    monkeypatch.setattr(sys, "argv", ["pipeline", "--input", str(tmp_path), "--output", str(output)])
+    assert pipeline.main() == 1
+    with (output / "report.csv").open(newline="") as report:
+        a, b, c = csv.DictReader(report)
+    assert a["decode_status"] == "ok"
+    assert a["frames_sampled"] == "9"
+    assert a["duplicate_check"] == "excluded"
+    assert "Duplicate check failed" in a["error"]
+    assert a["status"] == "FAIL"
+    assert a["reasons"] == "excessive_blur|underexposure|freeze|duplicate_check_failed"
+    assert b["similar_video_count"] == c["similar_video_count"] == "1"
+    with (output / "duplicate_pairs.csv").open(newline="") as report:
+        (pair,) = csv.DictReader(report)
+    assert (pair["video_a"], pair["video_b"]) == ("b.mp4", "c.mp4")

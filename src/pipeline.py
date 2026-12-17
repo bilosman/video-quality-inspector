@@ -7,6 +7,14 @@ from pathlib import Path
 
 import cv2
 
+from .embeddings import (
+    DEFAULT_DUPLICATE_THRESHOLD,
+    VideoEmbedding,
+    find_duplicates,
+    load_encoder,
+    sha256,
+)
+from .evaluator import DEFAULT_MAX_FLAGGED_RATIO, evaluate_video, validate_max_flagged_ratio
 from .ingestion import decode_video, validate_sample_rate
 from .metrics import (
     DEFAULT_EXPOSURE,
@@ -33,7 +41,10 @@ REPORT_FIELDS = (
     "overexposed_frame_count", "overexposed_frame_ratio",
     "frames_decoded", "freeze_diff_threshold", "freeze_min_seconds",
     "freeze_count", "frozen_seconds", "first_freeze_start_seconds",
+    "duplicate_check", "duplicate_threshold", "exact_duplicate_count",
+    "similar_video_count", "max_flagged_ratio", "status", "reasons",
 )
+PAIR_FIELDS = ("video_a", "video_b", "match_type", "cosine_similarity")
 
 
 def inspect_video(
@@ -42,6 +53,7 @@ def inspect_video(
     blur_threshold: float = DEFAULT_BLUR_THRESHOLD,
     exposure_thresholds: ExposureThresholds = DEFAULT_EXPOSURE,
     freeze_thresholds: FreezeThresholds = DEFAULT_FREEZE,
+    embedding: VideoEmbedding | None = None,
 ) -> dict:
     row = {
         "filename": path.name,
@@ -72,6 +84,12 @@ def inspect_video(
                 if not sampled:
                     continue
 
+                if embedding is not None:
+                    try:
+                        embedding.add(frame)
+                    except (OSError, RuntimeError, ValueError, cv2.error) as error:
+                        row["error"] = f"Duplicate check failed: {error}"
+                        embedding = None
                 score = detect_blur(gray)
                 exposure = measure_exposure(gray, exposure_thresholds)
                 variance_sum += score
@@ -107,9 +125,36 @@ def inspect_video(
     return row
 
 
+def annotate_duplicates(rows, vectors, hashes, threshold):
+    """Attach symmetric counts to the two videos in each matching pair."""
+    pairs = find_duplicates(vectors, threshold, hashes=hashes)
+    valid = {}
+    for row in rows:
+        row["duplicate_threshold"] = threshold
+        name = row["filename"]
+        if row["error"]:
+            row["duplicate_check"] = "excluded"
+            continue
+        valid[name] = row
+        row["exact_duplicate_count"] = 0
+        if len(hashes) < 2:
+            row["duplicate_check"] = "no_peer"
+        elif name in vectors:
+            row["duplicate_check"] = "exact_and_visual"
+            row["similar_video_count"] = 0
+        else:
+            row["duplicate_check"] = "exact_only"
+
+    for pair in pairs:
+        field = "exact_duplicate_count" if pair.match_type == "exact_copy" else "similar_video_count"
+        valid[pair.video_a][field] += 1
+        valid[pair.video_b][field] += 1
+    return pairs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Inspect MP4 metadata, decoding, blur, exposure and freezes."
+        description="Inspect MP4 metadata, decoding, blur, exposure, freezes and duplicates."
     )
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
     parser.add_argument("--output", type=Path, required=True, help="Directory for report.csv")
@@ -144,10 +189,24 @@ def main() -> int:
         "--freeze-min-seconds", type=float, default=DEFAULT_FREEZE.freeze_min_seconds,
         help="Minimum duration of a suspected freeze in seconds (default: %(default)s)",
     )
+    parser.add_argument(
+        "--duplicate-threshold", type=float, default=DEFAULT_DUPLICATE_THRESHOLD,
+        help="Report visual matches with cosine similarity above this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--download-weights", action="store_true",
+        help="Allow downloading missing pretrained ResNet-18 weights into the Torch cache",
+    )
+    parser.add_argument(
+        "--max-flagged-ratio", type=float, default=DEFAULT_MAX_FLAGGED_RATIO,
+        help="Fail if any blur or exposure fraction exceeds this limit (default: %(default)s)",
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.blur_threshold) or args.blur_threshold < 0:
         parser.error("--blur-threshold must be finite and non-negative")
+    if not 0 <= args.duplicate_threshold <= 1:
+        parser.error("--duplicate-threshold must be between 0 and 1")
 
     try:
         validate_sample_rate(args.sample_rate)
@@ -155,6 +214,7 @@ def main() -> int:
         parser.error(f"--sample-rate: {error}")
 
     try:
+        validate_max_flagged_ratio(args.max_flagged_ratio)
         exposure_thresholds = ExposureThresholds(
             underexposure_threshold=args.underexposure_threshold,
             overexposure_threshold=args.overexposure_threshold,
@@ -178,19 +238,53 @@ def main() -> int:
     if not videos:
         parser.error(f"No MP4 files found in {args.input}")
 
-    args.output.mkdir(parents=True, exist_ok=True)
+    try:
+        encoder = load_encoder(args.download_weights) if len(videos) > 1 else None
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"Could not load ResNet-18: {error}\n")
+
+    rows, vectors, hashes = [], {}, {}
     exit_code = 0
+    for path in videos:
+        embedding = VideoEmbedding(encoder) if encoder is not None else None
+        row = inspect_video(
+            path, args.sample_rate, args.blur_threshold, exposure_thresholds, freeze_thresholds,
+            embedding=embedding,
+        )
+        rows.append(row)
+        if not row["error"] and len(videos) > 1:
+            try:
+                digest = sha256(path)
+                if embedding is not None:
+                    vector = embedding.finish()
+                    if vector is None:
+                        raise ValueError("No usable samples")
+                    vectors[path.name] = vector
+                hashes[path.name] = digest
+            except (OSError, RuntimeError, ValueError, cv2.error) as error:
+                row["error"] = f"Duplicate check failed: {error}"
+        if row["error"]:
+            print(f"{path.name}: {row['error']}", file=sys.stderr)
+            exit_code = 1
+
+    pairs = annotate_duplicates(rows, vectors, hashes, args.duplicate_threshold)
+    if len(hashes) > 1 and encoder is None:
+        print("Duplicate check: exact_only. Use --download-weights to enable ResNet-18.", file=sys.stderr)
+
+    for row in rows:
+        row["max_flagged_ratio"] = args.max_flagged_ratio
+        row["status"], reasons = evaluate_video(row, args.max_flagged_ratio)
+        row["reasons"] = "|".join(reasons)
+
+    args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / "report.csv").open("w", newline="", encoding="utf-8") as report:
         writer = csv.DictWriter(report, fieldnames=REPORT_FIELDS)
         writer.writeheader()
-        for path in videos:
-            row = inspect_video(
-                path, args.sample_rate, args.blur_threshold, exposure_thresholds, freeze_thresholds
-            )
-            writer.writerow(row)
-            if row["decode_status"] == "error":
-                print(f"{path.name}: {row['error']}", file=sys.stderr)
-                exit_code = 1
+        writer.writerows(rows)
+    with (args.output / "duplicate_pairs.csv").open("w", newline="", encoding="utf-8") as report:
+        writer = csv.DictWriter(report, fieldnames=PAIR_FIELDS)
+        writer.writeheader()
+        writer.writerows(asdict(pair) for pair in pairs)
     return exit_code
 
 
