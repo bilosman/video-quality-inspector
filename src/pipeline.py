@@ -1,5 +1,4 @@
 import argparse
-import csv
 import math
 import sys
 from dataclasses import asdict
@@ -26,25 +25,10 @@ from .metrics import (
     measure_exposure,
     to_grayscale,
 )
+from .report import write_reports
 
 
 DEFAULT_BLUR_THRESHOLD = 100.0
-REPORT_FIELDS = (
-    "filename", "width", "height", "fps", "frame_count", "duration_seconds",
-    "file_size_bytes", "frames_sampled", "decode_status", "error",
-    "blur_threshold", "mean_laplacian_variance", "blurred_frame_count",
-    "blurred_frame_ratio",
-    "underexposure_threshold", "overexposure_threshold",
-    "dark_pixel_cutoff", "bright_pixel_cutoff", "mean_brightness",
-    "mean_dark_pixel_ratio", "mean_bright_pixel_ratio",
-    "underexposed_frame_count", "underexposed_frame_ratio",
-    "overexposed_frame_count", "overexposed_frame_ratio",
-    "frames_decoded", "freeze_diff_threshold", "freeze_min_seconds",
-    "freeze_count", "frozen_seconds", "first_freeze_start_seconds",
-    "duplicate_check", "duplicate_threshold", "exact_duplicate_count",
-    "similar_video_count", "max_flagged_ratio", "status", "reasons",
-)
-PAIR_FIELDS = ("video_a", "video_b", "match_type", "cosine_similarity")
 
 
 def inspect_video(
@@ -57,9 +41,10 @@ def inspect_video(
 ) -> dict:
     row = {
         "filename": path.name,
+        "sample_rate": rate,
         "frames_sampled": 0,
         "decode_status": "ok",
-        "error": "",
+        "error": None,
         "blur_threshold": blur_threshold,
         "blurred_frame_count": 0,
         **asdict(exposure_thresholds),
@@ -157,7 +142,7 @@ def main() -> int:
         description="Inspect MP4 metadata, decoding, blur, exposure, freezes and duplicates."
     )
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
-    parser.add_argument("--output", type=Path, required=True, help="Directory for report.csv")
+    parser.add_argument("--output", type=Path, required=True, help="Directory for CSV and JSON reports")
     parser.add_argument(
         "--sample-rate", type=float, default=1.0, help="Frames to sample per second (default: 1)"
     )
@@ -273,18 +258,12 @@ def main() -> int:
 
     for row in rows:
         row["max_flagged_ratio"] = args.max_flagged_ratio
-        row["status"], reasons = evaluate_video(row, args.max_flagged_ratio)
-        row["reasons"] = "|".join(reasons)
+        row["status"], row["reasons"] = evaluate_video(row, args.max_flagged_ratio)
 
-    args.output.mkdir(parents=True, exist_ok=True)
-    with (args.output / "report.csv").open("w", newline="", encoding="utf-8") as report:
-        writer = csv.DictWriter(report, fieldnames=REPORT_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
-    with (args.output / "duplicate_pairs.csv").open("w", newline="", encoding="utf-8") as report:
-        writer = csv.DictWriter(report, fieldnames=PAIR_FIELDS)
-        writer.writeheader()
-        writer.writerows(asdict(pair) for pair in pairs)
+    try:
+        write_reports(args.output, rows, pairs)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Could not write reports: {error}\n")
     return exit_code
 
 

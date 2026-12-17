@@ -1,4 +1,5 @@
 import csv
+import json
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,30 @@ def run_cli(input_dir, output_dir, *options):
     )
 
 
+def assert_reports_agree(output):
+    data = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    assert set(data) == {"videos", "duplicate_pairs"}
+    for key, filename in (("videos", "report.csv"), ("duplicate_pairs", "duplicate_pairs.csv")):
+        with (output / filename).open(newline="", encoding="utf-8") as report:
+            reader = csv.DictReader(report)
+            rows = list(reader)
+        assert isinstance(data[key], list)
+        for record, row in zip(data[key], rows, strict=True):
+            assert set(record) == set(reader.fieldnames)
+            for field, value in record.items():
+                if field == "reasons":
+                    assert value == (row[field].split("|") if row[field] else [])
+                elif not row[field]:
+                    assert value is None
+                elif field in {"filename", "decode_status", "error", "duplicate_check",
+                              "status", "video_a", "video_b", "match_type"}:
+                    assert value == row[field]
+                else:
+                    assert type(value) in (int, float)
+                    assert value == float(row[field])
+    return data
+
+
 def test_cli_reports_video_metadata(tmp_path):
     input_dir = tmp_path / "videos"
     input_dir.mkdir()
@@ -51,7 +76,7 @@ def test_cli_reports_video_metadata(tmp_path):
             "frames_decoded", "freeze_diff_threshold", "freeze_min_seconds",
             "freeze_count", "frozen_seconds", "first_freeze_start_seconds",
             "duplicate_check", "duplicate_threshold", "exact_duplicate_count",
-            "similar_video_count", "max_flagged_ratio", "status", "reasons",
+            "similar_video_count", "max_flagged_ratio", "status", "reasons", "sample_rate",
         ]
         rows = list(reader)
 
@@ -91,8 +116,16 @@ def test_cli_reports_video_metadata(tmp_path):
     assert row["duplicate_check"] == "no_peer"
     assert row["exact_duplicate_count"] == "0"
     assert row["similar_video_count"] == ""
+    assert float(row["sample_rate"]) == 1
     with (output_dir / "duplicate_pairs.csv").open(newline="") as pairs:
         assert list(csv.DictReader(pairs)) == []
+    data = assert_reports_agree(output_dir)
+    assert data["duplicate_pairs"] == []
+    (video,) = data["videos"]
+    assert video["width"] == 1920
+    assert video["frames_sampled"] == 26
+    assert video["error"] is None
+    assert video["first_freeze_start_seconds"] is None
 
 
 def test_cli_detects_frozen_tail_even_with_sparse_visual_samples(tmp_path):
@@ -111,6 +144,9 @@ def test_cli_detects_frozen_tail_even_with_sparse_visual_samples(tmp_path):
     # The near-identical run can begin just before the 180 padded frames.
     assert float(row["first_freeze_start_seconds"]) == pytest.approx(25.6, abs=2 / 60)
     assert float(row["frozen_seconds"]) == pytest.approx(3.0, abs=2 / 60)
+    (video,) = assert_reports_agree(output)["videos"]
+    assert video["sample_rate"] == 0.1
+    assert "freeze" in video["reasons"]
 
 
 def test_unsampled_motion_breaks_a_freeze_and_truncated_tail_keeps_evidence(tmp_path, monkeypatch):
@@ -188,6 +224,12 @@ def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
     assert float(good["max_flagged_ratio"]) == 0.2
     assert good["status"] == "FAIL"
     assert good["reasons"] == "overexposure"
+    bad_video, good_video = assert_reports_agree(output)["videos"]
+    assert bad_video["frame_count"] is None
+    assert bad_video["frames_decoded"] == 0
+    assert bad_video["reasons"] == ["decode_error"]
+    assert bad_video["sample_rate"] == good_video["sample_rate"] == 0.5
+    assert good_video["reasons"] == ["overexposure"]
 
 
 def test_blur_uses_strict_threshold_for_each_sample(tmp_path, monkeypatch):
@@ -249,6 +291,34 @@ def test_cli_rejects_empty_directory(tmp_path):
     assert result.returncode == 2
     assert "No MP4 files" in result.stderr
     assert not output.exists()
+
+
+def test_cli_preserves_quoted_unicode_filenames_and_decode_errors(tmp_path):
+    name = '雪, "camera 1".mp4'
+    (tmp_path / name).write_bytes(b"not a video")
+    output = tmp_path / "reports"
+    result = run_cli(tmp_path, output)
+    assert result.returncode == 1
+    (video,) = assert_reports_agree(output)["videos"]
+    assert video["filename"] == name
+    assert name in video["error"]
+    assert video["status"] == "FAIL"
+
+
+def test_blocked_json_destination_preserves_previous_csv_reports(tmp_path):
+    (tmp_path / "bad.mp4").write_bytes(b"not a video")
+    output = tmp_path / "reports"
+    (output / "report.json").mkdir(parents=True)
+    for name in ("report.csv", "duplicate_pairs.csv"):
+        (output / name).write_text("previous run")
+
+    result = run_cli(tmp_path, output)
+    assert result.returncode == 1
+    assert "Could not write reports" in result.stderr
+    assert "report.json" in result.stderr
+    assert "Traceback" not in result.stderr
+    for name in ("report.csv", "duplicate_pairs.csv"):
+        assert (output / name).read_text() == "previous run"
 
 
 @pytest.mark.parametrize("rate", ["0", "-1", "nan", "inf"])
@@ -349,6 +419,8 @@ def test_cli_pass_has_empty_reasons_at_configured_limit(tmp_path, monkeypatch):
     assert float(row["max_flagged_ratio"]) == float(row["blurred_frame_ratio"]) == 1 / 3
     assert row["status"] == "PASS"
     assert row["reasons"] == ""
+    (video,) = assert_reports_agree(output)["videos"]
+    assert video["reasons"] == []
 
 
 def test_cli_reports_exact_pair_offline_and_excludes_unreadable_inputs(tmp_path, monkeypatch):
@@ -381,6 +453,9 @@ def test_cli_reports_exact_pair_offline_and_excludes_unreadable_inputs(tmp_path,
             "video_a": "clean.mp4", "video_b": "duplicate.mp4",
             "match_type": "exact_copy", "cosine_similarity": "",
         }]
+    (pair,) = assert_reports_agree(output)["duplicate_pairs"]
+    assert pair["match_type"] == "exact_copy"
+    assert pair["cosine_similarity"] is None
 
 
 def test_visual_candidates_keep_both_identities_and_ignore_partial_videos(tmp_path, monkeypatch):
@@ -421,6 +496,9 @@ def test_visual_candidates_keep_both_identities_and_ignore_partial_videos(tmp_pa
     assert partial["duplicate_check"] == "excluded"
     assert partial["status"] == "FAIL"
     assert partial["reasons"] == "decode_error|excessive_blur|underexposure"
+    data = assert_reports_agree(output)
+    assert data["duplicate_pairs"][0]["cosine_similarity"] == pytest.approx(1.0)
+    assert data["videos"][2]["reasons"] == ["decode_error", "excessive_blur", "underexposure"]
 
 
 @pytest.mark.parametrize("failure", ["hash", "batch", "last_batch"])

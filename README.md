@@ -1,7 +1,7 @@
 # Video Quality Inspector
 
 Inspect a directory of MP4s and report metadata, decoding problems, blur,
-exposure, suspected freezes and duplicate pairs in CSV. Each video receives
+exposure, suspected freezes and duplicate pairs in CSV and JSON. Each video receives
 a quality decision and the reasons behind it.
 
 ## Run
@@ -16,13 +16,31 @@ python -m src.pipeline --input data/test --output outputs --sample-rate 1 --blur
 ```
 
 The CLI reads MP4 files directly inside the input directory in filename order.
-It creates the output directory if needed and replaces `report.csv` and
-`duplicate_pairs.csv` there. The input videos and labels are left untouched.
+It creates the output directory if needed and writes three UTF-8 files.
+The input videos and labels are left untouched.
+
+| File | Contents |
+| --- | --- |
+| `report.csv` | One row per video, including unreadable files |
+| `duplicate_pairs.csv` | One row per matching pair, or just the header when there are no matches |
+| `report.json` | An object with `videos` and `duplicate_pairs` arrays in the same order as the CSV rows |
+
+Both formats use the same field names. JSON stores numeric measurements as
+numbers and uses `null` for unavailable values and absent errors. CSV leaves
+those cells empty. A measured zero stays zero in both formats. JSON stores
+`reasons` as an array, such as `["excessive_blur", "freeze"]` or `[]` for a
+pass. CSV uses `excessive_blur|freeze` or an empty cell.
+
+The inspector finishes writing all three temporary files before replacing the
+previous reports. Each file is replaced separately. If a replacement fails,
+check the output directory and rerun before comparing reports.
 
 ## Sampling
 
 `--sample-rate` is a positive, finite number of samples per second. The default
 is 1. For example, a rate of 0.5 selects one frame every two seconds.
+The reports record the requested rate as `sample_rate`, the source frame
+rate as `fps` and the actual sample count as `frames_sampled`.
 OpenCV decodes frames sequentially. Blur, exposure and visual matching use the
 first frame in each time interval, starting at zero. The sampler skips empty intervals and
 never repeats a frame to meet a higher rate. Freeze detection uses every
@@ -234,7 +252,7 @@ A run can finish successfully even when a video receives `FAIL` for blur.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | All videos were processed successfully. |
-| 1 | A video or model failed. Check standard error and any available report. |
+| 1 | Video processing, model loading or report writing failed. Check standard error. |
 | 2 | Invalid arguments, missing input directory or no MP4 files. |
 
 ## Test
@@ -251,5 +269,7 @@ fractions and aggregation across complete and truncated clips.
 Deterministic vectors test cosine similarity, pair identity and batching.
 Evaluator tests cover strict ratio boundaries, missing samples, partial
 decodes, status precedence and multiple simultaneous reasons.
+Report tests compare every CSV field against JSON for videos and pairs,
+including missing measurements, multiple reasons and quoted filenames.
 The pretrained smoke test runs when the weights are cached and otherwise
 reports a skip. Tests never request a weights download.
