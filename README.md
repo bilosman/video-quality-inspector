@@ -16,7 +16,7 @@ python -m src.pipeline --input data/test --output outputs --sample-rate 1 --blur
 ```
 
 The CLI reads MP4 files directly inside the input directory in filename order.
-It creates the output directory if needed and writes three UTF-8 files.
+It creates the output directory if needed and writes three UTF-8 files by default.
 The input videos and labels are left untouched.
 
 | File | Contents |
@@ -31,7 +31,7 @@ those cells empty. A measured zero stays zero in both formats. JSON stores
 `reasons` as an array, such as `["excessive_blur", "freeze"]` or `[]` for a
 pass. CSV uses `excessive_blur|freeze` or an empty cell.
 
-The inspector finishes writing all three temporary files before replacing the
+The inspector finishes writing all temporary files before replacing the
 previous reports. Each file is replaced separately. If a replacement fails,
 check the output directory and rerun before comparing reports.
 
@@ -253,7 +253,73 @@ A run can finish successfully even when a video receives `FAIL` for blur.
 | --- | --- |
 | 0 | All videos were processed successfully. |
 | 1 | Video processing, model loading or report writing failed. Check standard error. |
-| 2 | Invalid arguments, missing input directory or no MP4 files. |
+| 2 | Invalid arguments or labels, missing input directory or no MP4 files. |
+
+## Benchmark
+
+Run a fresh inspection with the labels stored alongside the test directory.
+
+```sh
+python -m src.pipeline --input data/test --output outputs --benchmark-labels data/ground_truth.csv
+```
+
+This adds `outputs/benchmark.json` to the usual reports. Runs without
+`--benchmark-labels` leave any earlier benchmark file untouched. Keep each
+benchmark with its matching `report.json` to retain the thresholds used.
+
+The label CSV must have a `filename,defect` header and exactly one row per
+input MP4. The inspector validates the file list before decoding. Labels
+identify the injected defect. They never influence predictions. If a clip
+cannot be processed, the benchmark records `incomplete`, names the affected
+files and withholds scores. The regular reports retain partial findings.
+
+### How scoring works
+
+- Each video contributes once to each of four checks. The benchmark uses
+  the individual reasons, so a video that fails for blur can also count
+  as a detected freeze. It scores underexposure and overexposure separately.
+- The fixture generator copies the one `none` clip to make each `duplicate`.
+  All unordered pairs within that group are expected byte matches. Every
+  other pair is negative for exact copying. The labels give no ground truth
+  for visual similarity, so the benchmark reports a separate candidate
+  count when embeddings are available.
+- Each check reports true positives (TP), false positives (FP), false
+  negatives (FN) and true negatives (TN), plus the filenames or pairs behind
+  each error. Precision is TP / (TP + FP), recall is TP / (TP + FN), F1 is
+  2TP / (2TP + FP + FN) and false-positive rate is FP / (FP + TN).
+  A zero denominator produces JSON `null`, shown below as an em dash.
+
+### Measured results
+
+With the default thresholds and one sample per second, each video check
+covered six clips. The exact-copy check covered 15 unordered pairs.
+
+| Check | TP | FP | FN | TN | Precision | Recall | F1 | False-positive rate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blur | 1 | 5 | 0 | 0 | 16.7% | 100% | 28.6% | 100% |
+| Underexposure | 1 | 0 | 0 | 5 | 100% | 100% | 100% | 0% |
+| Overexposure | 0 | 0 | 1 | 5 | — | 0% | 0% | 0% |
+| Freeze | 1 | 0 | 0 | 5 | 100% | 100% | 100% | 0% |
+| Exact copy | 1 | 0 | 0 | 14 | 100% | 100% | 100% | 0% |
+
+Blur flagged all six clips. Only `blurry.mp4` had injected blur. No sample
+crossed the overexposure threshold, so the inspector missed `bright.mp4`
+and overexposure precision was undefined. The exact match was `clean.mp4`
+with `duplicate.mp4`. This run used `exact_only` because pretrained weights
+were unavailable.
+
+One run on an Apple M2 Pro (10 logical CPUs, macOS 26.1, arm64) took
+**22.99 seconds** for **9,402 decoded frames** and **159 sampled frames**.
+That works out to **409.0 decoded frames/s** and **6.92 samples/s** of
+wall time. Both rates use the same interval, starting before model setup
+and ending after quality decisions. It includes decoding, detection and
+file hashing. It excludes label validation, scoring and report writes.
+Throughput with visual embeddings is unmeasured.
+
+All six clips came from one recording. The labels cover one injected change
+per variant and can omit other visible defects. Treat these results as a
+single-source smoke test. Use separate source recordings for calibration
+and held-out evaluation before drawing conclusions about other footage.
 
 ## Test
 
@@ -271,5 +337,7 @@ Evaluator tests cover strict ratio boundaries, missing samples, partial
 decodes, status precedence and multiple simultaneous reasons.
 Report tests compare every CSV field against JSON for videos and pairs,
 including missing measurements, multiple reasons and quoted filenames.
+Benchmark tests cover label validation, undefined rates, multiple defects,
+unordered pairs, incomplete runs and frame-count denominators.
 The pretrained smoke test runs when the weights are cached and otherwise
 reports a skip. Tests never request a weights download.

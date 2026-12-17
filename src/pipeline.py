@@ -1,11 +1,14 @@
 import argparse
+import csv
 import math
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from time import perf_counter
 
 import cv2
 
+from .benchmark import benchmark, read_labels
 from .embeddings import (
     DEFAULT_DUPLICATE_THRESHOLD,
     VideoEmbedding,
@@ -25,7 +28,7 @@ from .metrics import (
     measure_exposure,
     to_grayscale,
 )
-from .report import write_reports
+from .report import report_paths, write_reports
 
 
 DEFAULT_BLUR_THRESHOLD = 100.0
@@ -144,6 +147,10 @@ def main() -> int:
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
     parser.add_argument("--output", type=Path, required=True, help="Directory for CSV and JSON reports")
     parser.add_argument(
+        "--benchmark-labels", type=Path, metavar="CSV",
+        help="Compare against single-source filename,defect labels and write benchmark.json",
+    )
+    parser.add_argument(
         "--sample-rate", type=float, default=1.0, help="Frames to sample per second (default: 1)"
     )
     parser.add_argument(
@@ -223,6 +230,17 @@ def main() -> int:
     if not videos:
         parser.error(f"No MP4 files found in {args.input}")
 
+    labels = None
+    if args.benchmark_labels is not None:
+        try:
+            targets = report_paths(args.output, include_benchmark=True)
+            if any(path.exists() and path.samefile(args.benchmark_labels) for path in targets):
+                parser.error("Report output would overwrite the benchmark labels")
+            labels = read_labels(args.benchmark_labels, {path.name for path in videos})
+        except (OSError, ValueError, csv.Error) as error:
+            parser.error(f"--benchmark-labels: {error}")
+
+    start = perf_counter()
     try:
         encoder = load_encoder(args.download_weights) if len(videos) > 1 else None
     except (ImportError, OSError, RuntimeError, ValueError) as error:
@@ -260,8 +278,15 @@ def main() -> int:
         row["max_flagged_ratio"] = args.max_flagged_ratio
         row["status"], row["reasons"] = evaluate_video(row, args.max_flagged_ratio)
 
+    benchmark_result = None
+    if labels is not None:
+        benchmark_result = benchmark(rows, pairs, labels, perf_counter() - start)
+        if benchmark_result["status"] == "incomplete":
+            print("Benchmark incomplete. Check the per-video errors in report.json.", file=sys.stderr)
+            exit_code = 1
+
     try:
-        write_reports(args.output, rows, pairs)
+        write_reports(args.output, rows, pairs, benchmark_result)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Could not write reports: {error}\n")
     return exit_code

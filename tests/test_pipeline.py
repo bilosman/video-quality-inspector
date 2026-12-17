@@ -126,6 +126,7 @@ def test_cli_reports_video_metadata(tmp_path):
     assert video["frames_sampled"] == 26
     assert video["error"] is None
     assert video["first_freeze_start_seconds"] is None
+    assert not (output_dir / "benchmark.json").exists()
 
 
 def test_cli_detects_frozen_tail_even_with_sparse_visual_samples(tmp_path):
@@ -291,6 +292,72 @@ def test_cli_rejects_empty_directory(tmp_path):
     assert result.returncode == 2
     assert "No MP4 files" in result.stderr
     assert not output.exists()
+
+
+def test_cli_benchmarks_exact_pairs_offline_with_unchanged_labels(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "empty-cache"))
+    for name in ("clean.mp4", "duplicate.mp4"):
+        shutil.copyfile(PROJECT_ROOT / "data/test" / name, tmp_path / name)
+    labels = tmp_path / "labels.csv"
+    content = b"filename,defect\nduplicate.mp4,duplicate\nclean.mp4,none\n"
+    labels.write_bytes(content)
+    output = tmp_path / "reports"
+    result = run_cli(
+        tmp_path, output, "--benchmark-labels", str(labels), "--sample-rate", "0.1",
+        "--blur-threshold", "0",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert labels.read_bytes() == content
+    assert_reports_agree(output)
+    summary = json.loads((output / "benchmark.json").read_text())
+    assert summary["performance"]["frames_sampled"] == 6
+    assert summary["performance"]["decoded_fps"] > 0
+    assert summary["detectors"]["blur"]["tn"] == 2
+    assert summary["detectors"]["blur"]["precision"] is None
+    assert summary["duplicates"]["pairs_evaluated"] == 1
+    assert summary["duplicates"]["exact_copy"]["tp"] == 1
+    assert summary["duplicates"]["visual_candidate_count"] is None
+
+
+def test_cli_benchmark_rejects_mismatched_labels_before_processing(tmp_path):
+    (tmp_path / "video.mp4").touch()
+    labels = tmp_path / "truth.csv"
+    labels.write_text("filename,defect\nother.mp4,none\n")
+    output = tmp_path / "reports"
+    result = run_cli(tmp_path, output, "--benchmark-labels", str(labels))
+    assert result.returncode == 2
+    assert "missing" in result.stderr and "unexpected" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("label_name", ["report.csv", "REPORT.CSV"])
+def test_cli_cannot_overwrite_the_label_file_with_reports(tmp_path, label_name):
+    (tmp_path / "video.mp4").touch()
+    labels = tmp_path / label_name
+    labels.write_text("filename,defect\nvideo.mp4,none\n")
+    target = tmp_path / "report.csv"
+    if not target.exists():
+        # Exercise the same file identity on case-sensitive filesystems.
+        target.hardlink_to(labels)
+    result = run_cli(tmp_path, tmp_path, "--benchmark-labels", str(labels))
+    assert result.returncode == 2
+    assert "would overwrite" in result.stderr
+    assert labels.read_text() == "filename,defect\nvideo.mp4,none\n"
+
+
+def test_cli_replaces_previous_benchmark_with_incomplete_result_on_failure(tmp_path):
+    (tmp_path / "bad.mp4").write_bytes(b"invalid")
+    labels = tmp_path / "labels.csv"
+    labels.write_text("filename,defect\nbad.mp4,blur\n")
+    output = tmp_path / "reports"
+    output.mkdir()
+    summary = output / "benchmark.json"
+    summary.write_text('{"status":"complete"}')
+    result = run_cli(tmp_path, output, "--benchmark-labels", str(labels))
+    assert result.returncode == 1
+    assert json.loads(summary.read_text())["status"] == "incomplete"
+    assert_reports_agree(output)
 
 
 def test_cli_preserves_quoted_unicode_filenames_and_decode_errors(tmp_path):

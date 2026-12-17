@@ -25,6 +25,13 @@ REPORT_FIELDS = (
 PAIR_FIELDS = ("video_a", "video_b", "match_type", "cosine_similarity")
 
 
+def report_paths(output: Path, include_benchmark: bool) -> list[Path]:
+    paths = [output / name for name in ("report.csv", "duplicate_pairs.csv", "report.json")]
+    if include_benchmark:
+        paths.append(output / "benchmark.json")
+    return paths
+
+
 def _write_csv(path, fields, rows):
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -32,12 +39,20 @@ def _write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
-def write_reports(output: Path, rows: list[dict], pairs: list[DuplicatePair]) -> None:
+def _write_json(path: Path, data: dict) -> None:
+    with path.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+
+
+def write_reports(
+    output: Path, rows: list[dict], pairs: list[DuplicatePair], benchmark_result: dict | None = None
+) -> None:
     """Write the same video and pair records in CSV and JSON."""
     videos = [dict.fromkeys(REPORT_FIELDS) | row for row in rows]
     duplicate_pairs = [asdict(pair) for pair in pairs]
     output.mkdir(parents=True, exist_ok=True)
-    targets = [output / name for name in ("report.csv", "duplicate_pairs.csv", "report.json")]
+    targets = report_paths(output, benchmark_result is not None)
     for target in targets:
         if target.is_dir():
             raise IsADirectoryError(f"Report path is a directory: {target}")
@@ -48,11 +63,8 @@ def write_reports(output: Path, rows: list[dict], pairs: list[DuplicatePair]) ->
         csv_rows = ({**video, "reasons": "|".join(video["reasons"])} for video in videos)
         _write_csv(temp / "report.csv", REPORT_FIELDS, csv_rows)
         _write_csv(temp / "duplicate_pairs.csv", PAIR_FIELDS, duplicate_pairs)
-        with (temp / "report.json").open("w", encoding="utf-8") as stream:
-            json.dump(
-                {"videos": videos, "duplicate_pairs": duplicate_pairs},
-                stream, ensure_ascii=False, allow_nan=False, indent=2,
-            )
-            stream.write("\n")
+        _write_json(temp / "report.json", {"videos": videos, "duplicate_pairs": duplicate_pairs})
+        if benchmark_result is not None:
+            _write_json(temp / "benchmark.json", benchmark_result)
         for target in targets:
             (temp / target.name).replace(target)
