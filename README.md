@@ -1,7 +1,7 @@
 # Video Quality Inspector
 
-Inspect a directory of MP4s and report metadata, decoding problems and sampled
-blur measurements in CSV.
+Inspect a directory of MP4s and report metadata, decoding problems, blur and
+exposure measurements in CSV.
 
 ## Run
 
@@ -64,6 +64,43 @@ The scores separated these two clips, but the default cutoff was too high.
 All six clips come from one source. Calibrate on additional sources and
 evaluate on separate footage before using a cutoff to accept or reject videos.
 
+## Exposure
+
+Each sample uses the same grayscale image as the blur check. The inspector
+flags underexposure or overexposure using the frame's mean intensity on a
+0–255 scale. It also measures how much of the image is near black or white.
+
+| CLI option | Default | What it measures |
+| --- | ---: | --- |
+| `--underexposure-threshold` | 40 | Flag frames with a mean below 40 |
+| `--overexposure-threshold` | 220 | Flag frames with a mean above 220 |
+| `--dark-pixel-cutoff` | 10 | Fraction of pixels below 10 |
+| `--bright-pixel-cutoff` | 245 | Fraction of pixels above 245 |
+
+Values equal to a boundary are excluded. Each lower limit must be smaller
+than its upper limit. Pixel cutoffs are integers. The pixel fractions are
+diagnostic and do not trigger frame flags.
+
+The CSV records all four settings, the average frame brightness and the
+average of each pixel fraction across samples. Underexposed and overexposed
+frames each have a count and a ratio to `frames_sampled`. All averages and
+ratios use only successfully sampled frames and are blank for zero samples.
+
+### Fixture results
+
+With the defaults at one sample per second, the dark clip was detected and
+the bright clip was missed.
+
+| Clip | Mean brightness | Dark pixels | Bright pixels | Underexposed | Overexposed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clean | 107.99 | 0.005% | 0.215% | 0/26 | 0/26 |
+| Dark | 29.35 | 49.016% | 0.000% | 26/26 | 0/26 |
+| Bright | 199.87 | 0.000% | 32.518% | 0/26 | 0/26 |
+
+The bright clip's frame means ranged from 182.42 to 208.21. Even with about
+a third of its pixels near white, no frame crossed 220. A whole-frame mean
+can miss washed-out regions. The current thresholds remain experimental.
+
 ## Reading the report
 
 Each MP4 gets one row. An unreadable file, invalid metadata or fewer decoded
@@ -71,7 +108,7 @@ frames than reported sets `decode_status` to `error`. The row gives the reason,
 leaves unavailable values blank and retains the number of samples read so far.
 The CLI continues with the next file. OpenCV can conceal damaged frames, and
 frame counts can be inaccurate, so `ok` means no decoding problem was detected.
-Blur flags do not affect the decoding status or the exit code.
+Blur and exposure flags do not affect the decoding status or the exit code.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -86,4 +123,5 @@ the local `data/test/clean.mp4` fixture (1,537 frames at 60 FPS, verified with
 ffprobe). At the default rate it yields 26 samples from 0 through 25 seconds.
 Media files are excluded from Git. A simulated decoder tests timing, early
 termination and resource release. Synthetic stripes and checkerboards test the
-blur score, the strict threshold boundary and aggregation across frames.
+blur score. Synthetic intensity patterns test exposure boundaries, pixel
+fractions and aggregation across complete and truncated clips.

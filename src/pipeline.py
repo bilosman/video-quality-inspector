@@ -2,12 +2,19 @@ import argparse
 import csv
 import math
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import cv2
 
 from .ingestion import read_video, validate_sample_rate
-from .metrics import detect_blur
+from .metrics import (
+    DEFAULT_EXPOSURE,
+    ExposureThresholds,
+    detect_blur,
+    measure_exposure,
+    to_grayscale,
+)
 
 
 DEFAULT_BLUR_THRESHOLD = 100.0
@@ -16,10 +23,20 @@ REPORT_FIELDS = (
     "file_size_bytes", "frames_sampled", "decode_status", "error",
     "blur_threshold", "mean_laplacian_variance", "blurred_frame_count",
     "blurred_frame_ratio",
+    "underexposure_threshold", "overexposure_threshold",
+    "dark_pixel_cutoff", "bright_pixel_cutoff", "mean_brightness",
+    "mean_dark_pixel_ratio", "mean_bright_pixel_ratio",
+    "underexposed_frame_count", "underexposed_frame_ratio",
+    "overexposed_frame_count", "overexposed_frame_ratio",
 )
 
 
-def inspect_video(path: Path, rate: float, blur_threshold: float = DEFAULT_BLUR_THRESHOLD) -> dict:
+def inspect_video(
+    path: Path,
+    rate: float,
+    blur_threshold: float = DEFAULT_BLUR_THRESHOLD,
+    exposure_thresholds: ExposureThresholds = DEFAULT_EXPOSURE,
+) -> dict:
     row = {
         "filename": path.name,
         "frames_sampled": 0,
@@ -27,18 +44,33 @@ def inspect_video(path: Path, rate: float, blur_threshold: float = DEFAULT_BLUR_
         "error": "",
         "blur_threshold": blur_threshold,
         "blurred_frame_count": 0,
+        **asdict(exposure_thresholds),
+        "underexposed_frame_count": 0,
+        "overexposed_frame_count": 0,
     }
     variance_sum = 0.0
+    brightness_sum = 0.0
+    dark_ratio_sum = 0.0
+    bright_ratio_sum = 0.0
     try:
         row["file_size_bytes"] = path.stat().st_size
         with read_video(path, rate) as (metadata, samples):
             row.update(metadata)
             for _, frame in samples:
-                score = detect_blur(frame)
+                gray = to_grayscale(frame)
+                score = detect_blur(gray)
+                exposure = measure_exposure(gray, exposure_thresholds)
                 variance_sum += score
+                brightness_sum += exposure.mean_brightness
+                dark_ratio_sum += exposure.dark_pixel_ratio
+                bright_ratio_sum += exposure.bright_pixel_ratio
                 row["frames_sampled"] += 1
                 if score < blur_threshold:
                     row["blurred_frame_count"] += 1
+                if exposure.underexposed:
+                    row["underexposed_frame_count"] += 1
+                if exposure.overexposed:
+                    row["overexposed_frame_count"] += 1
     except (OSError, ValueError, cv2.error) as error:
         row["decode_status"] = "error"
         row["error"] = str(error)
@@ -47,11 +79,16 @@ def inspect_video(path: Path, rate: float, blur_threshold: float = DEFAULT_BLUR_
     if count:
         row["mean_laplacian_variance"] = variance_sum / count
         row["blurred_frame_ratio"] = row["blurred_frame_count"] / count
+        row["mean_brightness"] = brightness_sum / count
+        row["mean_dark_pixel_ratio"] = dark_ratio_sum / count
+        row["mean_bright_pixel_ratio"] = bright_ratio_sum / count
+        row["underexposed_frame_ratio"] = row["underexposed_frame_count"] / count
+        row["overexposed_frame_ratio"] = row["overexposed_frame_count"] / count
     return row
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Inspect MP4 metadata, decoding and blur.")
+    parser = argparse.ArgumentParser(description="Inspect MP4 metadata, decoding, blur and exposure.")
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
     parser.add_argument("--output", type=Path, required=True, help="Directory for report.csv")
     parser.add_argument(
@@ -60,6 +97,22 @@ def main() -> int:
     parser.add_argument(
         "--blur-threshold", type=float, default=DEFAULT_BLUR_THRESHOLD,
         help="Flag samples with Laplacian variance below this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--underexposure-threshold", type=float, default=DEFAULT_EXPOSURE.underexposure_threshold,
+        help="Flag frames with mean brightness below this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--overexposure-threshold", type=float, default=DEFAULT_EXPOSURE.overexposure_threshold,
+        help="Flag frames with mean brightness above this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--dark-pixel-cutoff", type=int, default=DEFAULT_EXPOSURE.dark_pixel_cutoff,
+        help="Measure the fraction of pixels below this intensity (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--bright-pixel-cutoff", type=int, default=DEFAULT_EXPOSURE.bright_pixel_cutoff,
+        help="Measure the fraction of pixels above this intensity (default: %(default)s)",
     )
     args = parser.parse_args()
 
@@ -70,6 +123,16 @@ def main() -> int:
         validate_sample_rate(args.sample_rate)
     except ValueError as error:
         parser.error(f"--sample-rate: {error}")
+
+    try:
+        exposure_thresholds = ExposureThresholds(
+            underexposure_threshold=args.underexposure_threshold,
+            overexposure_threshold=args.overexposure_threshold,
+            dark_pixel_cutoff=args.dark_pixel_cutoff,
+            bright_pixel_cutoff=args.bright_pixel_cutoff,
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
     if not args.input.is_dir():
         parser.error(f"Input directory does not exist: {args.input}")
@@ -87,7 +150,7 @@ def main() -> int:
         writer = csv.DictWriter(report, fieldnames=REPORT_FIELDS)
         writer.writeheader()
         for path in videos:
-            row = inspect_video(path, args.sample_rate, args.blur_threshold)
+            row = inspect_video(path, args.sample_rate, args.blur_threshold, exposure_thresholds)
             writer.writerow(row)
             if row["decode_status"] == "error":
                 print(f"{path.name}: {row['error']}", file=sys.stderr)

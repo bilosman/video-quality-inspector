@@ -43,6 +43,11 @@ def test_cli_reports_video_metadata(tmp_path):
             "file_size_bytes", "frames_sampled", "decode_status", "error",
             "blur_threshold", "mean_laplacian_variance", "blurred_frame_count",
             "blurred_frame_ratio",
+            "underexposure_threshold", "overexposure_threshold",
+            "dark_pixel_cutoff", "bright_pixel_cutoff", "mean_brightness",
+            "mean_dark_pixel_ratio", "mean_bright_pixel_ratio",
+            "underexposed_frame_count", "underexposed_frame_ratio",
+            "overexposed_frame_count", "overexposed_frame_ratio",
         ]
         rows = list(reader)
 
@@ -64,6 +69,15 @@ def test_cli_reports_video_metadata(tmp_path):
     count = int(row["blurred_frame_count"])
     assert 0 <= count <= 26
     assert float(row["blurred_frame_ratio"]) == pytest.approx(count / 26)
+    assert float(row["underexposure_threshold"]) == 40
+    assert float(row["overexposure_threshold"]) == 220
+    assert int(row["dark_pixel_cutoff"]) == 10
+    assert int(row["bright_pixel_cutoff"]) == 245
+    assert 40 < float(row["mean_brightness"]) < 220
+    assert 0 <= float(row["mean_dark_pixel_ratio"]) <= 1
+    assert 0 <= float(row["mean_bright_pixel_ratio"]) <= 1
+    assert int(row["underexposed_frame_count"]) == int(row["overexposed_frame_count"]) == 0
+    assert float(row["underexposed_frame_ratio"]) == float(row["overexposed_frame_ratio"]) == 0
 
 
 def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
@@ -74,7 +88,11 @@ def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
     shutil.copyfile(PROJECT_ROOT / "data/test/clean.mp4", videos / "good.MP4")
     output = tmp_path / "reports"
 
-    result = run_cli(videos, output, "--sample-rate", "0.5", "--blur-threshold", "0")
+    result = run_cli(
+        videos, output, "--sample-rate", "0.5", "--blur-threshold", "0",
+        "--underexposure-threshold", "0", "--overexposure-threshold", "1",
+        "--dark-pixel-cutoff", "0", "--bright-pixel-cutoff", "255",
+    )
 
     assert result.returncode == 1, result.stderr
     assert "bad.mp4" in result.stderr
@@ -88,11 +106,22 @@ def test_cli_reports_bad_file_and_continues_sampling(tmp_path):
     assert bad["frames_sampled"] == "0"
     assert bad["mean_laplacian_variance"] == ""
     assert bad["blurred_frame_ratio"] == ""
+    assert bad["mean_brightness"] == ""
+    assert bad["mean_dark_pixel_ratio"] == bad["mean_bright_pixel_ratio"] == ""
+    assert bad["underexposed_frame_ratio"] == bad["overexposed_frame_ratio"] == ""
     assert good["decode_status"] == "ok"
     assert good["frames_sampled"] == "13"  # 0, 2, ..., 24 seconds
     assert float(good["blur_threshold"]) == 0
     assert int(good["blurred_frame_count"]) == 0
     assert float(good["blurred_frame_ratio"]) == 0
+    assert float(good["underexposure_threshold"]) == 0
+    assert float(good["overexposure_threshold"]) == 1
+    assert int(good["dark_pixel_cutoff"]) == 0
+    assert int(good["bright_pixel_cutoff"]) == 255
+    assert float(good["mean_dark_pixel_ratio"]) == float(good["mean_bright_pixel_ratio"]) == 0
+    assert int(good["overexposed_frame_count"]) == 13
+    assert float(good["overexposed_frame_ratio"]) == 1
+    assert int(good["underexposed_frame_count"]) == 0
 
 
 def test_blur_uses_strict_threshold_for_each_sample(tmp_path, monkeypatch):
@@ -116,6 +145,34 @@ def test_blur_uses_strict_threshold_for_each_sample(tmp_path, monkeypatch):
     assert higher["blurred_frame_count"] == 2
     assert higher["blurred_frame_ratio"] == pytest.approx(2 / 3)
     assert higher["mean_laplacian_variance"] == row["mean_laplacian_variance"]
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_exposure_aggregates_only_sampled_frames(tmp_path, monkeypatch, truncated):
+    path = tmp_path / "exposure.mp4"
+    path.touch()
+    # Different counts on each side make swapped dark and bright fields visible.
+    levels = [0, 0, 39, 40, 220, 221, 255]
+
+    def samples():
+        for time, level in enumerate(levels):
+            yield time, np.full((4, 4, 3), level, dtype=np.uint8)
+        if truncated:
+            raise ValueError("Early end of video")
+
+    monkeypatch.setattr(
+        pipeline, "read_video", lambda path, rate: nullcontext(({"frame_count": 360}, samples()))
+    )
+    row = pipeline.inspect_video(path, rate=1)
+    assert row["decode_status"] == ("error" if truncated else "ok")
+    assert row["frames_sampled"] == 7
+    assert row["mean_brightness"] == pytest.approx(sum(levels) / 7)
+    assert row["mean_dark_pixel_ratio"] == pytest.approx(2 / 7)
+    assert row["mean_bright_pixel_ratio"] == pytest.approx(1 / 7)
+    assert row["underexposed_frame_count"] == 3
+    assert row["overexposed_frame_count"] == 2
+    assert row["underexposed_frame_ratio"] == pytest.approx(3 / 7)
+    assert row["overexposed_frame_ratio"] == pytest.approx(2 / 7)
 
 
 def test_cli_rejects_empty_directory(tmp_path):
@@ -143,4 +200,23 @@ def test_cli_rejects_invalid_blur_threshold(tmp_path, threshold):
     assert result.returncode == 2
     assert "--blur-threshold" in result.stderr
     assert "non-negative" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("--underexposure-threshold", "-1"),
+        ("--underexposure-threshold", "nan"),
+        ("--overexposure-threshold", "inf"),
+        ("--overexposure-threshold", "40"),
+        ("--dark-pixel-cutoff", "246"),
+        ("--bright-pixel-cutoff", "256"),
+    ],
+)
+def test_cli_rejects_invalid_exposure_settings(tmp_path, option, value):
+    output = tmp_path / "reports"
+    result = run_cli(tmp_path, output, option, value)
+    assert result.returncode == 2
+    assert "255" in result.stderr
     assert not output.exists()
