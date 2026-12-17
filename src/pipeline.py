@@ -7,10 +7,13 @@ from pathlib import Path
 
 import cv2
 
-from .ingestion import read_video, validate_sample_rate
+from .ingestion import decode_video, validate_sample_rate
 from .metrics import (
     DEFAULT_EXPOSURE,
+    DEFAULT_FREEZE,
     ExposureThresholds,
+    FreezeDetector,
+    FreezeThresholds,
     detect_blur,
     measure_exposure,
     to_grayscale,
@@ -28,6 +31,8 @@ REPORT_FIELDS = (
     "mean_dark_pixel_ratio", "mean_bright_pixel_ratio",
     "underexposed_frame_count", "underexposed_frame_ratio",
     "overexposed_frame_count", "overexposed_frame_ratio",
+    "frames_decoded", "freeze_diff_threshold", "freeze_min_seconds",
+    "freeze_count", "frozen_seconds", "first_freeze_start_seconds",
 )
 
 
@@ -36,6 +41,7 @@ def inspect_video(
     rate: float,
     blur_threshold: float = DEFAULT_BLUR_THRESHOLD,
     exposure_thresholds: ExposureThresholds = DEFAULT_EXPOSURE,
+    freeze_thresholds: FreezeThresholds = DEFAULT_FREEZE,
 ) -> dict:
     row = {
         "filename": path.name,
@@ -47,17 +53,25 @@ def inspect_video(
         **asdict(exposure_thresholds),
         "underexposed_frame_count": 0,
         "overexposed_frame_count": 0,
+        "frames_decoded": 0,
+        **asdict(freeze_thresholds),
     }
+    freezes = FreezeDetector(freeze_thresholds)
     variance_sum = 0.0
     brightness_sum = 0.0
     dark_ratio_sum = 0.0
     bright_ratio_sum = 0.0
     try:
         row["file_size_bytes"] = path.stat().st_size
-        with read_video(path, rate) as (metadata, samples):
+        with decode_video(path, rate) as (metadata, frames):
             row.update(metadata)
-            for _, frame in samples:
+            for seconds, frame, sampled in frames:
+                row["frames_decoded"] += 1
                 gray = to_grayscale(frame)
+                freezes.update(seconds, gray)
+                if not sampled:
+                    continue
+
                 score = detect_blur(gray)
                 exposure = measure_exposure(gray, exposure_thresholds)
                 variance_sum += score
@@ -75,6 +89,12 @@ def inspect_video(
         row["decode_status"] = "error"
         row["error"] = str(error)
 
+    if row["frames_decoded"]:
+        row["freeze_count"] = freezes.freeze_count
+        row["frozen_seconds"] = round(freezes.frozen_seconds, 6)
+        if freezes.first_freeze_start_seconds is not None:
+            row["first_freeze_start_seconds"] = round(freezes.first_freeze_start_seconds, 6)
+
     count = row["frames_sampled"]
     if count:
         row["mean_laplacian_variance"] = variance_sum / count
@@ -88,7 +108,9 @@ def inspect_video(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Inspect MP4 metadata, decoding, blur and exposure.")
+    parser = argparse.ArgumentParser(
+        description="Inspect MP4 metadata, decoding, blur, exposure and freezes."
+    )
     parser.add_argument("--input", type=Path, required=True, help="Directory of MP4 files")
     parser.add_argument("--output", type=Path, required=True, help="Directory for report.csv")
     parser.add_argument(
@@ -114,6 +136,14 @@ def main() -> int:
         "--bright-pixel-cutoff", type=int, default=DEFAULT_EXPOSURE.bright_pixel_cutoff,
         help="Measure the fraction of pixels above this intensity (default: %(default)s)",
     )
+    parser.add_argument(
+        "--freeze-diff-threshold", type=float, default=DEFAULT_FREEZE.freeze_diff_threshold,
+        help="Mean absolute grayscale difference must be below this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--freeze-min-seconds", type=float, default=DEFAULT_FREEZE.freeze_min_seconds,
+        help="Minimum duration of a suspected freeze in seconds (default: %(default)s)",
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.blur_threshold) or args.blur_threshold < 0:
@@ -130,6 +160,10 @@ def main() -> int:
             overexposure_threshold=args.overexposure_threshold,
             dark_pixel_cutoff=args.dark_pixel_cutoff,
             bright_pixel_cutoff=args.bright_pixel_cutoff,
+        )
+        freeze_thresholds = FreezeThresholds(
+            freeze_diff_threshold=args.freeze_diff_threshold,
+            freeze_min_seconds=args.freeze_min_seconds,
         )
     except ValueError as error:
         parser.error(str(error))
@@ -150,7 +184,9 @@ def main() -> int:
         writer = csv.DictWriter(report, fieldnames=REPORT_FIELDS)
         writer.writeheader()
         for path in videos:
-            row = inspect_video(path, args.sample_rate, args.blur_threshold, exposure_thresholds)
+            row = inspect_video(
+                path, args.sample_rate, args.blur_threshold, exposure_thresholds, freeze_thresholds
+            )
             writer.writerow(row)
             if row["decode_status"] == "error":
                 print(f"{path.name}: {row['error']}", file=sys.stderr)

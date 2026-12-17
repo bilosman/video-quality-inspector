@@ -66,3 +66,56 @@ def test_exposure_uses_bgr_grayscale_and_custom_cutoffs():
     assert exposure.underexposed
     assert not exposure.overexposed
     assert exposure.dark_pixel_ratio == exposure.bright_pixel_ratio == 0.5
+
+
+def test_frame_difference_is_symmetric_and_avoids_uint8_wraparound():
+    a = np.array([[0, 255], [0, 10]], dtype=np.uint8)
+    b = np.array([[255, 0], [0, 12]], dtype=np.uint8)
+    assert metrics.frame_difference(a, b) == 128
+    assert metrics.frame_difference(b, a) == 128
+    assert metrics.frame_difference(a, a) == 0
+
+
+def test_frame_difference_uses_grayscale_for_bgr_frames():
+    black = np.zeros((4, 4, 3), dtype=np.uint8)
+    blue = black.copy()
+    blue[:, :, 0] = 255
+    assert metrics.frame_difference(blue, black) == 29
+
+
+def test_freeze_includes_exact_duration_and_extends_through_final_frame():
+    detector = metrics.FreezeDetector()
+    frame = np.zeros((4, 4), dtype=np.uint8)
+    detector.update(0.0, frame)
+    detector.update(1.999, frame)
+    assert detector.freeze_count == 0
+    assert detector.frozen_seconds == 0
+
+    detector.update(2.0, frame)
+    assert detector.freeze_count == 1
+    assert detector.frozen_seconds == pytest.approx(2.0)
+    detector.update(2.375, frame)
+    assert detector.freeze_count == 1
+    assert detector.frozen_seconds == pytest.approx(2.375)
+    assert detector.first_freeze_start_seconds == 0.0
+
+
+def test_difference_equal_to_limit_breaks_a_run_and_short_runs_do_not_add_up():
+    detector = metrics.FreezeDetector()
+    for timestamp, level in [(0, 0), (1.5, 0), (1.6, 1), (3, 1)]:
+        detector.update(timestamp, np.full((4, 4), level, dtype=np.uint8))
+    assert detector.freeze_count == 0
+    assert detector.frozen_seconds == 0
+    assert detector.first_freeze_start_seconds is None
+
+
+def test_freeze_sums_distinct_runs_using_consecutive_pairs_and_playback_times():
+    detector = metrics.FreezeDetector(
+        metrics.FreezeThresholds(freeze_diff_threshold=2, freeze_min_seconds=1)
+    )
+    # Each step within a run differs by 1, even as the image drifts from its start.
+    for timestamp, level in [(0, 50), (0.4, 0), (0.8, 1), (1.4, 2), (2, 80), (3.5, 81)]:
+        detector.update(timestamp, np.full((4, 4), level, dtype=np.uint8))
+    assert detector.first_freeze_start_seconds == pytest.approx(0.4)
+    assert detector.freeze_count == 2
+    assert detector.frozen_seconds == pytest.approx(2.5)

@@ -7,6 +7,7 @@ import cv2
 
 
 FrameSamples = Iterator[tuple[float, cv2.typing.MatLike]]
+DecodedFrames = Iterator[tuple[float, cv2.typing.MatLike, bool]]
 
 
 def validate_sample_rate(rate: float) -> None:
@@ -15,8 +16,8 @@ def validate_sample_rate(rate: float) -> None:
 
 
 @contextmanager
-def read_video(path: Path, rate: float = 1.0):
-    """Share one capture between metadata inspection and lazy frame sampling."""
+def decode_video(path: Path, rate: float = 1.0):
+    """Stream (seconds, BGR frame, selected for sampling) for every decoded frame."""
     validate_sample_rate(rate)
     video = cv2.VideoCapture(str(path))
     try:
@@ -38,9 +39,16 @@ def read_video(path: Path, rate: float = 1.0):
             "frame_count": int(frame_count),
             "duration_seconds": round(frame_count / fps, 6),
         }
-        yield metadata, _samples(video, fps, int(frame_count), rate)
+        yield metadata, _frames(video, fps, int(frame_count), rate)
     finally:
         video.release()
+
+
+@contextmanager
+def read_video(path: Path, rate: float = 1.0):
+    """Provide the metadata and sampled frames from a single capture."""
+    with decode_video(path, rate) as (metadata, frames):
+        yield metadata, ((seconds, frame) for seconds, frame, sampled in frames if sampled)
 
 
 def get_metadata(path: Path) -> dict[str, str | int | float]:
@@ -55,7 +63,7 @@ def sample_frames(path: Path, rate: float = 1.0) -> FrameSamples:
         yield from samples
 
 
-def _samples(video: cv2.VideoCapture, fps: float, frame_count: int, rate: float) -> FrameSamples:
+def _frames(video: cv2.VideoCapture, fps: float, frame_count: int, rate: float) -> DecodedFrames:
     decoded = 0
     last_interval = -1
     previous_time = 0.0
@@ -78,9 +86,10 @@ def _samples(video: cv2.VideoCapture, fps: float, frame_count: int, rate: float)
         # Allow for roundoff at boundaries. If the product overflows, sample every frame.
         position = seconds * rate + 1e-9
         interval = math.floor(position) if math.isfinite(position) else last_interval + 1
-        if interval > last_interval:
+        sampled = interval > last_interval
+        if sampled:
             last_interval = interval
-            yield seconds, frame
+        yield seconds, frame, sampled
 
     if decoded < frame_count:
         raise ValueError(f"Only decoded {decoded} of {frame_count} reported frames")

@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 
 import cv2
@@ -55,3 +56,60 @@ def measure_exposure(
         underexposed=brightness < thresholds.underexposure_threshold,
         overexposed=brightness > thresholds.overexposure_threshold,
     )
+
+
+def frame_difference(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean absolute grayscale difference without unsigned subtraction wraparound."""
+    return float(np.mean(cv2.absdiff(to_grayscale(a), to_grayscale(b))))
+
+
+@dataclass(frozen=True)
+class FreezeThresholds:
+    freeze_diff_threshold: float = 1.0
+    freeze_min_seconds: float = 2.0
+
+    def __post_init__(self):
+        if not 0 <= self.freeze_diff_threshold <= 255:
+            raise ValueError("--freeze-diff-threshold must be between 0 and 255")
+        if not math.isfinite(self.freeze_min_seconds) or self.freeze_min_seconds <= 0:
+            raise ValueError("--freeze-min-seconds must be finite and positive")
+
+
+DEFAULT_FREEZE = FreezeThresholds()
+
+
+class FreezeDetector:
+    """Track sustained similarity in playback order, keeping one previous frame."""
+
+    def __init__(self, thresholds: FreezeThresholds = DEFAULT_FREEZE):
+        self.thresholds = thresholds
+        self.freeze_count = 0
+        self.frozen_seconds = 0.0
+        self.first_freeze_start_seconds: float | None = None
+        self._previous: np.ndarray | None = None
+        self._run_start = 0.0
+        self._counted_duration = 0.0
+
+    def update(self, seconds: float, frame: np.ndarray) -> None:
+        gray = to_grayscale(frame)
+        previous = self._previous
+        self._previous = gray
+        if previous is None or (
+            frame_difference(previous, gray) >= self.thresholds.freeze_diff_threshold
+        ):
+            self._run_start = seconds
+            self._counted_duration = 0.0
+            return
+
+        duration = seconds - self._run_start
+        # Subtracting playback timestamps can round an exact boundary down.
+        if duration + 1e-9 < self.thresholds.freeze_min_seconds:
+            return
+
+        # Count the full run when it qualifies, then only its extension, including at EOF.
+        if self._counted_duration == 0:
+            self.freeze_count += 1
+            if self.first_freeze_start_seconds is None:
+                self.first_freeze_start_seconds = self._run_start
+        self.frozen_seconds += duration - self._counted_duration
+        self._counted_duration = duration

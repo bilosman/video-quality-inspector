@@ -1,7 +1,7 @@
 # Video Quality Inspector
 
-Inspect a directory of MP4s and report metadata, decoding problems, blur and
-exposure measurements in CSV.
+Inspect a directory of MP4s and report metadata, decoding problems, blur,
+exposure and suspected freezes in CSV.
 
 ## Run
 
@@ -22,9 +22,10 @@ previous report at that path. The input videos and labels are left untouched.
 
 `--sample-rate` is a positive, finite number of samples per second. The default
 is 1. For example, a rate of 0.5 selects one frame every two seconds.
-OpenCV decodes frames sequentially. The sampler yields the first frame in each
-time interval, starting at zero. It skips empty intervals and never repeats a
-frame to meet a higher rate. The CLI scores each sample without storing the video.
+OpenCV decodes frames sequentially. Blur and exposure use the first frame in
+each time interval, starting at zero. The sampler skips empty intervals and
+never repeats a frame to meet a higher rate. Freeze detection uses every
+decoded frame in the same pass.
 
 The sampler uses playback timestamps relative to the first frame. When a
 timestamp is missing or stops advancing, it estimates the next time using FPS.
@@ -101,6 +102,41 @@ The bright clip's frame means ranged from 182.42 to 208.21. Even with about
 a third of its pixels near white, no frame crossed 220. A whole-frame mean
 can miss washed-out regions. The current thresholds remain experimental.
 
+## Freeze detection
+
+The inspector compares each decoded frame with the previous one. It takes
+the absolute difference between corresponding grayscale pixels and averages
+those differences across the image. Two settings control what counts as a
+suspected freeze.
+
+| CLI option | Default | Rule |
+| --- | ---: | --- |
+| `--freeze-diff-threshold` | 1.0 | Each consecutive pair must have a mean difference strictly below this value (0–255). |
+| `--freeze-min-seconds` | 2.0 | The uninterrupted run must last at least this many seconds. |
+
+Duration runs from the first frame's playback timestamp to the last matching
+frame's timestamp. A difference at or above the cutoff ends the run. Short
+runs never add up to a freeze. When a run qualifies, its full duration counts,
+including a run that reaches the end of the video.
+
+The CSV records both settings and `frames_decoded`. It reports the number of
+qualifying runs (`freeze_count`), their combined duration (`frozen_seconds`)
+and the first start time (`first_freeze_start_seconds`, blank if none). If
+decoding fails, results cover only the decoded portion. With no decoded
+frames, freeze measurements are blank.
+
+### Fixture results
+
+At the defaults, the six clips produced 9,402 decoded frames, 9,396 consecutive
+comparisons and 159 visual samples. Only `frozen.mp4` triggered the detector.
+Its run started at 25.583 seconds and lasted 3.017 seconds. The last two
+frames before the three-second padding were already similar, adding one
+interval at 60 FPS. FFmpeg's `freezedetect` independently found the same start.
+
+Static scenes and slow changes can resemble freezes. A long gap between
+timestamps can also inflate the measured duration. Review the reported region
+before deciding whether the footage is usable.
+
 ## Reading the report
 
 Each MP4 gets one row. An unreadable file, invalid metadata or fewer decoded
@@ -108,7 +144,7 @@ frames than reported sets `decode_status` to `error`. The row gives the reason,
 leaves unavailable values blank and retains the number of samples read so far.
 The CLI continues with the next file. OpenCV can conceal damaged frames, and
 frame counts can be inaccurate, so `ok` means no decoding problem was detected.
-Blur and exposure flags do not affect the decoding status or the exit code.
+Visual quality flags do not affect the decoding status or the exit code.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -119,8 +155,10 @@ Blur and exposure flags do not affect the decoding status or the exit code.
 ## Test
 
 With the environment active, run `python -m pytest -q`. Integration tests use
-the local `data/test/clean.mp4` fixture (1,537 frames at 60 FPS, verified with
-ffprobe). At the default rate it yields 26 samples from 0 through 25 seconds.
+the local `data/test/clean.mp4` and `data/test/frozen.mp4` fixtures. The clean
+clip yields 26 samples at the default rate. The frozen clip test samples at
+0.1 FPS, so all three visual samples precede the frozen ending. The detector
+still finds it by comparing consecutive frames.
 Media files are excluded from Git. A simulated decoder tests timing, early
 termination and resource release. Synthetic stripes and checkerboards test the
 blur score. Synthetic intensity patterns test exposure boundaries, pixel

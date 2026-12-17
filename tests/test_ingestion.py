@@ -66,6 +66,18 @@ def test_iterator_streams_and_releases_on_early_close(capture):
     assert capture.released
 
 
+def test_decoding_marks_samples_without_dropping_intervening_frames(capture):
+    with ingestion.decode_video(CLEAN, rate=1) as (_, frames):
+        assert capture.reads == 0
+        assert next(frames) == (0.0, 0, True)
+        assert capture.reads == 1
+        assert list(frames) == [
+            (0.25, 1, False), (0.5, 2, False), (0.75, 3, False),
+            (1.0, 4, True), (1.25, 5, False),
+        ]
+    assert capture.released
+
+
 def test_non_integer_stride_uses_sample_times_without_drift(capture):
     # The first frame on or after each third of a second at 4 FPS.
     assert list(ingestion.sample_frames(CLEAN, rate=3)) == [
