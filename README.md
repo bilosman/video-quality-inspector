@@ -1,19 +1,78 @@
 # Video Quality Inspector
 
-Inspect a directory of MP4s and report metadata, decoding problems, blur,
-exposure, suspected freezes and duplicate pairs in CSV and JSON. Each video receives
-a quality decision and the reasons behind it.
+Inspect local MP4 datasets before ML training. The CLI checks decoding, blur,
+exposure, freezes and duplicate pairs. Each video gets a `PASS`, `REVIEW` or
+`FAIL` decision with supporting measurements in CSV and JSON.
 
-## Run
+On six variants of one recording, the default checks found the dark clip,
+the freeze and the byte copy. Blur flagged every clip and overexposure missed
+the bright one. [See the benchmark](#benchmark) before using the thresholds
+to filter footage. The inspector never deletes videos.
 
-From the project root, use uv to set up the Python 3.11 environment and install
-the locked dependencies.
+## Quick start
+
+Use Python 3.11 and uv from the project root. The commands below assume
+Bash or Zsh. The synthetic demo also needs Bash and FFmpeg with `libx264`.
+A CPU is sufficient. If the packages are already cached, use
+`uv sync --locked --offline` for the first step.
 
 ```sh
 uv sync --locked
 source .venv/bin/activate
-python -m src.pipeline --input data/test --output outputs --sample-rate 1 --blur-threshold 100
+python -m src.pipeline --help
 ```
+
+### Fresh checkout
+
+Git excludes video files. If `data/test` is absent, run the following once
+to create six synthetic MP4s for the tests and benchmark.
+
+```sh
+python scripts/prepare_demo.py
+python -m pytest -q -rs
+python -m src.pipeline --input data/test --output outputs --benchmark-labels data/ground_truth.csv
+```
+
+If the local fixtures already exist, skip the first command. The helper
+refuses to replace `data/test`. It creates moving color bars at 1920 × 1080,
+60 FPS and 1,537 frames. It runs the original generator in a temporary
+directory, checks its labels against the tracked `data/ground_truth.csv`
+and copies the generated clips into `data/test`. Avoid running
+`generate_test_data.sh` directly in the repository. It writes to `data/raw`
+and replaces the label CSV relative to its working directory.
+
+Expect six rows in `outputs/report.csv`, 15 evaluated pairs in
+`outputs/benchmark.json` and an exact match between `clean.mp4` and
+`duplicate.mp4`. The demo reproduces the timings and file relationships
+of the original clips, which are excluded from Git. The fixture tables
+below describe the original recording and its variants. Scores depend on
+the footage. For example, the default detector found underexposure on the
+original dark clip and missed it on the darkened color bars.
+
+### Inspect your own videos
+
+Point `--input` at your directory and choose a separate report directory.
+You can skip the demo and label file for this workflow.
+
+```sh
+python -m src.pipeline --input /path/to/videos --output outputs/inspection --sample-rate 1
+```
+
+### Verified environment
+
+`.python-version` selects Python 3.11. `uv.lock` pins the Python packages,
+including transitive dependencies. Bash and FFmpeg are separate tools.
+
+| Component | Tested version |
+| --- | --- |
+| Python | 3.11.1 locally, 3.11.5 in a fresh environment |
+| uv | 0.9.10 |
+| NumPy / opencv-python | 2.4.6 / 5.1.0.95 |
+| PyTorch / torchvision | 2.16.0 / 0.29.2 |
+| pytest | 9.2.0 |
+| FFmpeg | 9.1 with libx264 |
+
+## Reports
 
 The CLI reads MP4 files directly inside the input directory in filename order.
 It creates the output directory if needed and writes three UTF-8 files by default.
@@ -34,6 +93,21 @@ pass. CSV uses `excessive_blur|freeze` or an empty cell.
 The inspector finishes writing all temporary files before replacing the
 previous reports. Each file is replaced separately. If a replacement fails,
 check the output directory and rerun before comparing reports.
+
+## Architecture
+
+[`src/pipeline.py`](src/pipeline.py) validates the CLI options and runs
+one sequential decode per video. Cross-video matching happens after all
+video summaries are available.
+
+| Stage | Responsibility |
+| --- | --- |
+| [Ingestion](src/ingestion.py) | Read metadata, decode frames and determine which timestamps to sample. |
+| [Metrics](src/metrics.py) | Compare consecutive frames for freezes and measure blur and exposure on samples. |
+| [Embeddings](src/embeddings.py) | Hash file bytes and optionally compare pooled ResNet-18 vectors. |
+| [Evaluation](src/evaluator.py) | Combine all findings into one decision per video, retaining every reason. |
+| [Benchmark](src/benchmark.py) | Optionally compare the finished predictions with injection labels and measure throughput. |
+| [Reporting](src/report.py) | Serialize shared records into matching CSV and JSON files. |
 
 ## Sampling
 
@@ -323,21 +397,47 @@ and held-out evaluation before drawing conclusions about other footage.
 
 ## Test
 
-With the environment active, run `python -m pytest -q -rs`. Integration tests use
-the local clean, frozen and duplicate MP4 fixtures under `data/test`. The clean
-clip yields 26 samples at the default rate. The frozen clip test samples at
-0.1 FPS, so all three visual samples precede the frozen ending. The detector
-still finds it by comparing consecutive frames.
-Media files are excluded from Git. A simulated decoder tests timing, early
-termination and resource release. Synthetic stripes and checkerboards test the
-blur score. Synthetic intensity patterns test exposure boundaries, pixel
-fractions and aggregation across complete and truncated clips.
-Deterministic vectors test cosine similarity, pair identity and batching.
-Evaluator tests cover strict ratio boundaries, missing samples, partial
-decodes, status precedence and multiple simultaneous reasons.
-Report tests compare every CSV field against JSON for videos and pairs,
-including missing measurements, multiple reasons and quoted filenames.
-Benchmark tests cover label validation, undefined rates, multiple defects,
-unordered pairs, incomplete runs and frame-count denominators.
-The pretrained smoke test runs when the weights are cached and otherwise
-reports a skip. Tests never request a weights download.
+With the environment active and the demo or original fixtures in place,
+run `python -m pytest -q -rs`. Tests never download weights. The pretrained
+smoke test runs only when the ResNet-18 checkpoint is cached.
+
+Verification on macOS with the original fixtures and again in a clean
+environment with the demo yielded 127 passed and one skipped in each run.
+The skipped test required pretrained weights. Both benchmarks decoded
+9,402 frames, sampled 159 and detected the exact copy.
+
+- Integration tests expect the clean clip to yield 26 samples at the default
+  rate. The freeze test samples at 0.1 FPS, so all three visual samples
+  precede the frozen ending. Consecutive frames still reveal the freeze.
+- Synthetic arrays, simulated decoders and deterministic feature vectors
+  exercise threshold boundaries, truncated inputs, sampling, batching
+  and duplicate matching. Evaluator tests cover multiple reasons and
+  status precedence.
+- Report tests compare CSV with JSON, including missing measurements
+  and quoted filenames. Benchmark tests check label validation,
+  undefined rates, pair identities and incomplete runs.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| No MP4 files found | Use the directory that directly contains the MP4s. Run the demo helper once in a fresh checkout if the fixtures are missing. |
+| The demo stops before copying clips | Check that Bash and FFmpeg are on `PATH`. Run `ffmpeg -encoders` and look for `libx264`. If the labels differ, check the generator and tracked CSV before proceeding. |
+| A clip fails to decode | Check `error`, `frame_count` and `frames_decoded`. Inspect the stream with `ffprobe -hide_banner path/to/clip.mp4`. |
+| Visual matching is unavailable | Check `duplicate_check`. Missing weights allow exact matching. If a requested download fails, check network access and Python's trusted certificates, or omit `--download-weights` for an offline run. |
+| Benchmark labels fail validation | Match the CSV filenames, including case, to the input MP4s. Use a separate directory for unrelated clips. |
+
+## Memory and scaling
+
+Decoding streams frames. Freeze detection retains the previous grayscale
+frame, and the optional encoder holds up to eight sampled frames per batch.
+Memory for these checks stays bounded as video duration increases. Hashing
+reads the encoded files separately. Lowering the sample rate reduces visual
+analysis work, while freeze detection still decodes every frame.
+
+The inspector keeps summaries and optional vectors for the whole directory.
+For *n* videos it compares *n(n − 1)/2* pairs and stores matching pairs for
+reporting. Dense matches can therefore use quadratic memory. For larger
+datasets, group identical hashes first, persist per-video summaries, then
+use a vector index to shortlist visual candidates. Measure recall against
+exhaustive matching on a smaller set before adopting that approach.
